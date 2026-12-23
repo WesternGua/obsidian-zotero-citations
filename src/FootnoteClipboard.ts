@@ -54,50 +54,68 @@ function linesOf(text: string): Array<{ text: string; from: number; to: number }
 
 /** Keep offsets while masking fences, frontmatter, comments, escapes and inline code. */
 function markdownMask(text: string, preserveCitationMetadata = false): string {
-  const chars = text.split("");
+  // Build only the changed spans. Splitting the whole note into individual
+  // UTF-16 units allocates a large array twice on every editor change.
+  let mask = text;
+  const parts: string[] = [];
+  let cursor = 0;
   const blank = (from: number, to: number) => {
-    for (let i = from; i < to; i++) if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
+    parts.push(mask.slice(cursor, from), mask.slice(from, to).replace(/[^\r\n]+/g, run => " ".repeat(run.length)));
+    cursor = to;
   };
-  const lines = linesOf(text);
-  let fence: { char: string; length: number } | null = null;
-  let frontmatter = lines[0]?.text === "---" && lines.slice(1).some((line) => /^(---|\.\.\.)\s*$/.test(line.text));
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (frontmatter) {
-      blank(line.from, line.to);
-      if (i > 0 && /^(---|\.\.\.)\s*$/.test(line.text)) frontmatter = false;
-      continue;
+  const flush = () => {
+    if (!parts.length) return;
+    parts.push(mask.slice(cursor));
+    mask = parts.join("");
+    parts.length = 0;
+    cursor = 0;
+  };
+  if (text.startsWith("---") || text.includes("```") || text.includes("~~~")) {
+    const lines = linesOf(text);
+    let fence: { char: string; length: number } | null = null;
+    let frontmatter = lines[0]?.text === "---" && lines.slice(1).some((line) => /^(---|\.\.\.)\s*$/.test(line.text));
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (frontmatter) {
+        blank(line.from, line.to);
+        if (i > 0 && /^(---|\.\.\.)\s*$/.test(line.text)) frontmatter = false;
+        continue;
+      }
+      const match = line.text.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (fence) {
+        blank(line.from, line.to);
+        if (match && match[1][0] === fence.char && match[1].length >= fence.length && !match[2].trim()) fence = null;
+      } else if (match && (match[1][0] !== "`" || !match[2].includes("`"))) {
+        fence = { char: match[1][0], length: match[1].length };
+        blank(line.from, line.to);
+      }
     }
-    const match = line.text.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (fence) {
-      blank(line.from, line.to);
-      if (match && match[1][0] === fence.char && match[1].length >= fence.length && !match[2].trim()) fence = null;
-    } else if (match && (match[1][0] !== "`" || !match[2].includes("`"))) {
-      fence = { char: match[1][0], length: match[1].length };
-      blank(line.from, line.to);
-    }
+    flush();
   }
-  let mask = chars.join("");
-  for (let i = 0; i < mask.length;) {
-    if (mask[i] === "\\") { blank(i, Math.min(i + 2, mask.length)); i += 2; continue; }
-    if (mask.startsWith("<!--", i)) {
+  // Fences are already blanked. Skip ordinary prose between possible tokens.
+  const special = /\\|<!--|`/g;
+  let token: RegExpExecArray | null;
+  while ((token = special.exec(mask)) !== null) {
+    const i = token.index;
+    if (token[0] === "\\") {
+      special.lastIndex = Math.min(i + 2, mask.length);
+      blank(i, special.lastIndex);
+    } else if (token[0] === "<!--") {
       const end = mask.indexOf("-->", i + 4);
       const to = end < 0 ? mask.length : end + 3;
       if (!preserveCitationMetadata || !/^<!--\s*zotero(?:-intext|-inline)?:[^>]*-->/.test(mask.slice(i,to))) blank(i, to);
-      i = to; continue;
-    }
-    if (mask[i] === "`") {
+      special.lastIndex = to;
+    } else {
       let to = i + 1;
       while (mask[to] === "`") to++;
       const delimiter = mask.slice(i, to);
       let end = mask.indexOf(delimiter, to);
       while (end >= 0 && (mask[end - 1] === "`" || mask[end + delimiter.length] === "`")) end = mask.indexOf(delimiter, end + delimiter.length);
-      if (end >= 0) { blank(i, end + delimiter.length); i = end + delimiter.length; continue; }
-      i = to; continue;
+      special.lastIndex = end >= 0 ? end + delimiter.length : to;
+      if (end >= 0) blank(i, special.lastIndex);
     }
-    i++;
   }
-  mask = chars.join("");
+  flush();
   return mask;
 }
 
@@ -107,12 +125,13 @@ export function markdownCitationMask(text: string): string { return markdownMask
 export function parseFootnoteDocument(text: string): FootnoteDocument {
   const mask = markdownMask(text);
   const lines = linesOf(text);
-  const maskedLines = linesOf(mask);
+  const maskedLines = mask === text ? lines : linesOf(mask);
   const definitions: FootnoteDefinition[] = [];
   for (let i = 0; i < lines.length; i++) {
     const match = maskedLines[i].text.match(/^ {0,3}\[\^([^\]\n]+)\]:/);
     if (!match) continue;
-    const original = lines[i].text.match(/^ {0,3}\[\^([^\]\n]+)\]:/)!;
+    const original = lines[i].text.match(/^ {0,3}\[\^([^\]\n]+)\]:/);
+    if (!original) continue; // Masked inline code is not indentation.
     let next = i + 1;
     while (next < lines.length) {
       if (/^( {4}|\t)/.test(lines[next].text)) { next++; continue; }
@@ -126,12 +145,13 @@ export function parseFootnoteDocument(text: string): FootnoteDocument {
     i = next - 1;
   }
   const references: FootnoteReference[] = [];
+  const definitionStarts = new Set(definitions.map(def => def.labelFrom - 2));
   const re = /\[\^([^\]\r\n]+)\]/g;
   let match: RegExpExecArray | null;
   while ((match = re.exec(mask)) !== null) {
     const from = match.index;
     const to = from + match[0].length;
-    if (mask[to] === ":") continue;
+    if (definitionStarts.has(from)) continue;
     // Four-space indentation outside a definition is a Markdown code block.
     const lineStart = mask.lastIndexOf("\n", from - 1) + 1;
     if (/^( {4}|\t)/.test(text.slice(lineStart, from)) && !definitions.some((def) => from >= def.from && to <= def.to)) continue;
@@ -154,11 +174,17 @@ export function prepareFootnoteCopy(source: string, from: number, to: number): F
   const refs = doc.references.filter((ref) => ref.from >= from && ref.to <= to && !doc.definitions.some((def) => ref.from >= def.from && ref.to <= def.to));
   if (!refs.length) return null;
   const definitions = new Map<string, FootnoteDefinition>();
-  for (const def of doc.definitions) if (!definitions.has(footnoteKey(def.label))) definitions.set(footnoteKey(def.label), def);
+  const ambiguous = new Set<string>();
+  for (const def of doc.definitions) {
+    const key = footnoteKey(def.label);
+    if (definitions.has(key)) ambiguous.add(key);
+    definitions.set(key, def);
+  }
   const gathered = new Map<string, FootnoteDefinition>();
   const pending = [...refs.map((ref) => ref.label), ...selectedDefs.map((def) => def.label)];
   for (let i = 0; i < pending.length; i++) {
     const key = footnoteKey(pending[i]);
+    if (ambiguous.has(key)) return null; // Native copy preserves every selected definition.
     if (gathered.has(key)) continue;
     const def = definitions.get(key);
     if (!def) continue;
@@ -228,7 +254,7 @@ export function planFootnotePaste(target: string, from: number, to: number, payl
   for (const def of payload.definitions) reserved.add(footnoteKey(def.label));
   for (const ref of payload.references) reserved.add(footnoteKey(ref.label));
   let nextNumeric = 1;
-  for (const key of reserved) if (/^\d+$/.test(key) && Number.isSafeInteger(Number(key)) && Number(key) < Number.MAX_SAFE_INTEGER) nextNumeric = Math.max(nextNumeric, Number(key) + 1);
+  for (const key of reserved) if (/^\d+$/.test(key) && Number(key) < Number.MAX_SAFE_INTEGER - 2 * reserved.size) nextNumeric = Math.max(nextNumeric, Number(key) + 1);
   const labels = new Map<string, string>();
   const append: Array<{ label: string; raw: string }> = [];
   for (const incoming of payload.definitions) {

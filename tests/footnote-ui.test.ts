@@ -1,3 +1,4 @@
+import ZoteroCitations from "../src/main";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -52,6 +53,23 @@ async function run() {
   for(const el of [refs[1],def.querySelector("span")])el.addEventListener("dblclick",readingFootnoteDoubleClick);
   refs[1].dispatchEvent(new dom.window.MouseEvent("dblclick",{bubbles:true,cancelable:true}));assert.equal(destination,def);
   def.querySelector("span").dispatchEvent(new dom.window.MouseEvent("dblclick",{bubbles:true,cancelable:true}));assert.equal(destination,refs[1]);
+  const section = dom.window.document.createElement("div");
+  section.innerHTML = '<p><sup class="footnote-ref"><a class="footnote-link" href="#fn-1-hash" data-footref="abc">1</a></sup><sup class="footnote-ref"><a class="footnote-link" href="#fn-1-hash" data-footref="abc">1-1</a></sup></p><section class="footnotes"><ol><li id="fn-1-hash"><p>正文<a class="footnote-backref footnote-link" href="#fnref-1-hash">↩</a></p><ol><li>子项</li></ol></li></ol></section>';
+  const fake = {settings:{showWordStyleFootnotes:true},t:()=>"返回"};
+  for(let i=0;i<2;i++) ZoteroCitations.prototype.decorateRenderedFootnotes.call(fake as any, section, pane);
+  pane.replaceChildren(section);
+  const anchors = section.querySelectorAll(".zotero-rendered-footnote-ref");
+  const target = section.querySelector("li");
+  const label = target.querySelector("p > .zotero-footnote-definition-number");
+  assert.equal(anchors.length, 2);
+  assert.equal(anchors[1].textContent, "1-1");
+  assert.equal(section.querySelectorAll(".zotero-footnote-definition-number").length, 1);
+  for (const el of [anchors[0],anchors[1],target]) el.scrollIntoView=()=>{destination=el;};
+  pane.addEventListener("dblclick",readingFootnoteDoubleClick);
+  anchors[1].dispatchEvent(new dom.window.MouseEvent("dblclick",{bubbles:true,cancelable:true}));
+  assert.equal(destination,target);
+  label.dispatchEvent(new dom.window.MouseEvent("dblclick",{bubbles:true,cancelable:true}));
+  assert.equal(destination,anchors[1]);
   console.log("Isolated DOM: annotated and legacy multi-range inline chips, growing input, cancellation and reading-mode return navigation passed.");
  } finally {fs.rmSync(temp,{recursive:true,force:true});delete (globalThis as any).__zoteroTestRender;for(const [key,value]of saved)(globalThis as any)[key]=value;dom.window.close();}
 }

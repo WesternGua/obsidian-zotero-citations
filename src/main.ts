@@ -3,11 +3,11 @@
  * Reconstructed from the existing bundled plugin so the source tree is buildable again.
  */
 import * as obsidian from "obsidian";
-import { CitationManager, EndnoteDef, InTextCitation, InlineCitation, MinimalEditor } from "./CitationManager";
+import { CitationManager, CitationPlacementError, EndnoteDef, InTextCitation, InlineCitation, MinimalEditor } from "./CitationManager";
 import { CslEngine } from "./CslEngine";
 import { ExportManager } from "./ExportManager";
 import { createFootnoteExtension } from "./extensions/FootnoteExtension";
-import { readingFootnoteClick, readingFootnoteDoubleClick } from "./extensions/FootnoteNavigation";
+import { READING_REF, readingFootnoteClick, readingFootnoteDoubleClick } from "./extensions/FootnoteNavigation";
 import { createFootnoteClipboardExtension, handleFootnotePaste } from "./extensions/FootnoteClipboardExtension";
 import { appT, I18nValue, t } from "./i18n";
 import { ExportModal } from "./modals/ExportModal";
@@ -148,10 +148,14 @@ export default class ZoteroCitations extends obsidian.Plugin {
     this.registerEvent(this.app.workspace.on("editor-paste", (event, editor) => {
       handleFootnotePaste(event, editor);
     }));
-    this.registerMarkdownPostProcessor((el) => {
-      this.decorateRenderedFootnotes(el);
-      // Standard previews may attach the processed section after this callback.
-      if (!el.isConnected) requestAnimationFrame(() => this.decorateRenderedFootnotes(el));
+    this.registerMarkdownPostProcessor((el, ctx) => {
+      // Reading sections may be detached while postprocessors run.
+      const container = (ctx as { containerEl?: HTMLElement }).containerEl;
+      if (container?.closest(".markdown-reading-view") || el.isConnected) {
+        this.decorateRenderedFootnotes(el, container);
+      } else {
+        requestAnimationFrame(() => this.decorateRenderedFootnotes(el));
+      }
     });
     this.registerDomEvent(document,"click",readingFootnoteClick,true);
     this.registerDomEvent(document,"dblclick",readingFootnoteDoubleClick,true);
@@ -500,7 +504,9 @@ export default class ZoteroCitations extends obsidian.Plugin {
     try {
       this.applySelectedCitations(targetEditor, items, existingInline, existingEndnote, existingInText, originalItems);
     } catch (error) {
-      new obsidian.Notice(this.t("notice.styleFormatFailed", { error: String(error) }), 8000);
+      new obsidian.Notice(error instanceof CitationPlacementError
+        ? this.t("notice.invalidNotePosition")
+        : this.t("notice.styleFormatFailed", { error: String(error) }), 8000);
     }
     this.refocusObsidianWindow(targetEditor);
   }
@@ -885,65 +891,23 @@ export default class ZoteroCitations extends obsidian.Plugin {
     this.titlebarActions.delete(view);
   }
 
-  decorateRenderedFootnotes(root: HTMLElement) {
-    if (!root.closest(".markdown-reading-view")) return;
-    root.querySelectorAll<HTMLElement>(".footnotes ol > li").forEach((item,index) => {
+  decorateRenderedFootnotes(root: HTMLElement, container?: HTMLElement) {
+    if (!root.closest(".markdown-reading-view") && !container?.closest(".markdown-reading-view")) return;
+    root.querySelectorAll<HTMLElement>(".footnotes > ol > li").forEach((item,index) => {
       if (item.querySelector(".zotero-footnote-definition-number")) return;
       item.classList.add("zotero-navigable-footnote");
       const number = item.ownerDocument.createElement("span");
       number.className = "zotero-footnote-definition-number";
       number.textContent = "[" + (item.getAttribute("value") || String(index+1)) + "] ";
       number.title = this.t("footnote.jumpBack");
-      item.prepend(number);
+      (item.querySelector(":scope > p:first-child") ?? item).prepend(number);
     });
     if (!this.settings.showWordStyleFootnotes) return;
-    const refs = root.querySelectorAll("a.footnote-ref, a[data-footnote-ref]");
-    refs.forEach((refEl) => {
-      const ref = refEl as HTMLAnchorElement;
-      const marker = this.getRenderedFootnoteMarker(ref);
-      if (marker) ref.textContent = marker;
+    root.querySelectorAll<HTMLAnchorElement>(READING_REF).forEach(ref => {
+      // Preserve native reference IDs, repeated-use suffixes and accessibility labels.
       ref.classList.add("zotero-rendered-footnote-ref");
-      ref.parentElement?.classList.add("zotero-rendered-footnote-sup");
-      const tooltip = this.getRenderedFootnoteTooltip(ref, root);
-      ref.removeAttribute("title");
-      if (!tooltip) return;
-      ref.removeAttribute("aria-label");
+      ref.closest("sup")?.classList.add("zotero-rendered-footnote-sup");
     });
-  }
-
-  getRenderedFootnoteMarker(ref: HTMLAnchorElement) {
-    const text = ref.textContent?.trim() ?? "";
-    const fromText = text.match(/\d+/)?.[0];
-    if (fromText) return fromText;
-    const href = ref.getAttribute("href") ?? "";
-    return href.match(/\d+/)?.[0] ?? text.replace(/^\[|\]$/g, "");
-  }
-
-  getRenderedFootnoteTooltip(ref: HTMLAnchorElement, root: ParentNode) {
-    const href = ref.getAttribute("href");
-    if (!href?.startsWith("#")) return "";
-
-    const targetId = decodeURIComponent(href.slice(1));
-    const noteEl = this.findById(root, targetId) ?? ref.ownerDocument?.getElementById(targetId);
-    if (!noteEl) return "";
-
-    const cloned = noteEl.cloneNode(true) as HTMLElement;
-    cloned
-      .querySelectorAll('a.footnote-backref, a[data-footnote-backref], a[href^="#fnref"]')
-      .forEach((el) => el.remove());
-    return this.normalizeFootnoteText(cloned.textContent ?? "");
-  }
-
-  findById(root: ParentNode, id: string): HTMLElement | null {
-    if (!id) return null;
-    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
-      return root.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
-    }
-    return root.querySelector<HTMLElement>(`[id="${id.replace(/"/g, "\\\"")}"]`);
-  }
-
-  normalizeFootnoteText(text: string) {
-    return text.replace(/\s+/g, " ").trim();
   }
 
   toEditableLocator(locator?: string) {

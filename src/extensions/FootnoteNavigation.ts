@@ -11,7 +11,9 @@ export function resolveFootnoteJump(text: string, position: number, origins = ne
     const ref = refs.find(ref=>ref.from===origins.get(key)) || refs[0];
     return ref ? {label:key,from:position,to:ref.from,direction:"reference"} : null;
   }
-  const ref = doc.references.find(ref=>position>=ref.from&&position<=ref.to);
+  // At a shared boundary the next marker starts exactly where the previous ends.
+  const ref = doc.references.find(ref => position >= ref.from && position < ref.to)
+    ?? doc.references.find(ref => position === ref.to);
   if (!ref) return null;
   const def = doc.definitions.find(def=>footnoteKey(def.label)===footnoteKey(ref.label));
   return def ? {label:footnoteKey(ref.label),from:ref.from,to:def.labelFrom-2,direction:"definition"} : null;
@@ -36,7 +38,7 @@ export function createFootnoteNavigationExtension() {
       update(update: any) {
         if (!update.docChanged) return;
         const origins = returnPositions.get(update.view);
-        if (origins) for (const [label,pos] of origins) origins.set(label,update.changes.mapPos(pos));
+        if (origins) for (const [label,pos] of origins) origins.set(label,update.changes.mapPos(pos, 1));
       }
       destroy() {returnPositions.delete(this.view);}
     }),
@@ -49,38 +51,70 @@ export function createFootnoteNavigationExtension() {
   ];
 }
 
-/** Reading mode stays inside the clicked preview pane; no active-file changes. */
+export const READING_REF = "sup.footnote-ref > a.footnote-link[data-footref], a.footnote-ref, a[data-footnote-ref]";
+
+// Obsidian detaches distant sections in long previews. Keep stable anchor IDs,
+// never a detached element or a reference to another reading pane.
+const lastOrigin = new WeakMap<HTMLElement, Map<string, string>>();
+const readingOrigins = new WeakMap<HTMLElement, HTMLElement>();
+
+function rememberOrigin(pane: HTMLElement, ref: HTMLAnchorElement) {
+  const href = ref.getAttribute("href");
+  const id = ref.closest("sup[id]")?.id || ref.id;
+  if (!href?.startsWith("#") || !id) return;
+  let origins = lastOrigin.get(pane);
+  if (!origins) { origins = new Map(); lastOrigin.set(pane, origins); }
+  if (origins.size >= 512 && !origins.has(href)) origins.delete(origins.keys().next().value!);
+  origins.set(href, "#" + id);
+}
+
+export function readingFootnoteClick(event: MouseEvent): void {
+  const ref = (event.target as HTMLElement).closest<HTMLAnchorElement>(READING_REF);
+  const pane = ref?.closest<HTMLElement>(".markdown-reading-view");
+  if (ref && pane) rememberOrigin(pane, ref);
+}
+
 export function readingFootnoteDoubleClick(event: MouseEvent): void {
   const clicked = event.target as HTMLElement;
   const pane = clicked.closest<HTMLElement>(".markdown-reading-view");
   if (!pane) return;
-  const ref = clicked.closest<HTMLAnchorElement>("a.footnote-ref, a[data-footnote-ref]");
+  const ref = clicked.closest<HTMLAnchorElement>(READING_REF);
   const number = clicked.closest<HTMLElement>(".zotero-footnote-definition-number");
+  let destination: HTMLElement | undefined;
   if (ref) {
     const href = ref.getAttribute("href");
     if (!href?.startsWith("#")) return;
-    const id = decodeURIComponent(href.slice(1));
-    const target = Array.from(pane.querySelectorAll<HTMLElement>("[id]")).find(el=>el.id===id);
-    if (!target) return;
-    readingOrigins.set(target,ref);
-    target.scrollIntoView({block:"center"});
-    target.classList.add("zotero-footnote-jump-target");
-    setTimeout(()=>target.classList.remove("zotero-footnote-jump-target"),1500);
-    event.preventDefault(); event.stopPropagation();
+    let id: string;
+    try { id = decodeURIComponent(href.slice(1)); } catch { return; }
+    rememberOrigin(pane, ref);
+    destination = Array.from(pane.querySelectorAll<HTMLElement>("li[id]")).find(el => el.id === id);
+    if (!destination) return; // The original click already triggers native navigation.
+    readingOrigins.set(destination, ref);
   } else if (number) {
     const target = number.closest<HTMLElement>("li[id]");
     if (!target) return;
-    const remembered = readingOrigins.get(target);
-    const origin = remembered?.isConnected ? remembered : Array.from(pane.querySelectorAll<HTMLAnchorElement>("a.footnote-ref, a[data-footnote-ref]")).find(ref=>ref.getAttribute("href")==="#"+target.id);
-    if (!origin) return;
-    origin.scrollIntoView({block:"center"});
-    origin.classList.add("zotero-footnote-jump-target");
-    setTimeout(()=>origin.classList.remove("zotero-footnote-jump-target"),1500);
-    event.preventDefault(); event.stopPropagation();
+    const href = "#" + target.id;
+    const id = lastOrigin.get(pane)?.get(href);
+    const original = readingOrigins.get(target);
+    const candidates = Array.from(pane.querySelectorAll<HTMLAnchorElement>(READING_REF))
+      .filter(anchor => anchor.getAttribute("href") === href);
+    if (id) destination = candidates.find(anchor => "#" + (anchor.closest("sup[id]")?.id || anchor.id) === id);
+    if (!destination && !id && original?.isConnected && pane.contains(original) && original.getAttribute("href") === href) destination = original;
+    if (!destination) {
+      const links = Array.from(target.querySelectorAll<HTMLAnchorElement>("a.footnote-backref[href^='#fnref']"));
+      const back = links.find(anchor => anchor.getAttribute("href") === id) ?? (!candidates.length ? links[0] : null);
+      if (back) {
+        event.preventDefault(); event.stopPropagation();
+        back.click(); // Use the native back-link to mount the virtualized source section.
+        return;
+      }
+      destination = candidates[0];
+    }
   }
-}
-const readingOrigins = new WeakMap<HTMLElement,HTMLElement>();
-export function readingFootnoteClick(event: MouseEvent): void {
-  const target = event.target as HTMLElement;
-  if (target.closest(".markdown-reading-view") && target.closest("a.footnote-ref, a[data-footnote-ref], .zotero-footnote-definition-number")) event.preventDefault();
+  if (!destination) return;
+  const element = destination;
+  element.scrollIntoView({block:"center"});
+  element.classList.add("zotero-footnote-jump-target");
+  setTimeout(() => element.classList.remove("zotero-footnote-jump-target"), 1500);
+  event.preventDefault(); event.stopPropagation();
 }

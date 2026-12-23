@@ -132,3 +132,7 @@ void runAsyncTests().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
+
+for (const note of [input + "\n\n[^7]: Conflicting note", input.replace("[^7]: ","[^7]: 前置评注 ")]) {
+  assert.throws(() => transformManagedCitationsForPandoc(note, keys), /safely identify/);
+}

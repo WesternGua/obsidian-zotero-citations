@@ -2,6 +2,7 @@
  * CitationManager.ts – Static-methods-only class for parsing, building,
  * inserting, refreshing, and formatting Zotero citations in Obsidian.
  */
+import type { Editor } from "obsidian";
 import { ZoteroItem } from "./ZoteroAPI";
 import { CslEngine } from "./CslEngine";
 import { CITATION_END, citationBody, resolveCitationContent, visibleCitation, CitationBoundaryError } from "./CitationContent";
@@ -91,6 +92,8 @@ const IN_TEXT_LEGACY_RE_SRC = `<!-- zotero-inline:(${KEY_PAT}):([^ ]*) -->\\s*([
 const BIBLIOGRAPHY_START = "<!-- zotero-bibliography-start -->";
 const BIBLIOGRAPHY_END = "<!-- zotero-bibliography-end -->";
 
+export class CitationPlacementError extends Error {}
+
 export class CitationChangedError extends Error { constructor() { super("The citation changed while the operation was pending. Original text was preserved."); } }
 
 function safeDecodeLocator(raw: string): {value:string;error?:string} {
@@ -158,10 +161,18 @@ export class CitationManager {
     return results;
   }
 
-  static parseEndnoteDefs(content: string): EndnoteDef[] {
+  static parseEndnoteDefs(content: string, inventoryOnly = false): EndnoteDef[] {
     const results: EndnoteDef[] = [];
-    for (const definition of parseFootnoteDocument(content).definitions) {
+    const { definitions } = parseFootnoteDocument(content);
+    const counts = new Map<string, number>();
+    for (const { label } of definitions) {
+      const key = footnoteKey(label);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    for (const definition of definitions) {
       const body = citationBody(definition.raw,"endnote");
+      // Keep ambiguous entries in the bibliography inventory, never rewrite them.
+      if (!inventoryOnly && (counts.get(footnoteKey(definition.label)) !== 1 || !/^<!--\s*zotero:/.test(body))) continue;
       const entries = CitationManager.parseZoteroEntries(body, "zotero");
       if (!entries.length) continue;
       results.push({
@@ -188,7 +199,7 @@ export class CitationManager {
         }
       }
     }
-    for (const c of CitationManager.parseEndnoteDefs(content)) {
+    for (const c of CitationManager.parseEndnoteDefs(content, true)) {
       for (const entry of c.entries.length ? c.entries : [{ key: c.key, page: c.page, formattedText: c.formattedText }]) {
         if (!seen.has(entry.key)) {
           seen.add(entry.key);
@@ -215,10 +226,10 @@ export class CitationManager {
     ];
   }
 
-  static parseInTextCitations(content: string): InTextCitation[] {
+  static parseInTextCitations(content: string, mask = markdownCitationMask(content)): InTextCitation[] {
     const results: InTextCitation[] = [];
     const startRe = new RegExp(`\\^\\[<!-- zotero-intext:(${KEY_PAT}):([^ ]*) --> `, "g");
-    const mask = markdownCitationMask(content);
+
     let m: RegExpExecArray | null;
     while ((m = startRe.exec(mask)) !== null) {
       const index = m.index;
@@ -373,22 +384,60 @@ export class CitationManager {
   }
 
   private static nextNumericEndnoteLabel(content: string): string {
-    let max = 0;
-    const re = /\[\^(\d+)\]/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(content)) !== null) max = Math.max(max, parseInt(m[1]));
-    return String(max + 1);
+    const doc = parseFootnoteDocument(content);
+    const reserved = new Set([...doc.definitions, ...doc.references].map(entry => footnoteKey(entry.label)));
+    let next = 1;
+    for (const key of reserved) {
+      if (/^\d+$/.test(key) && Number(key) < Number.MAX_SAFE_INTEGER - reserved.size) next = Math.max(next, Number(key) + 1);
+    }
+    while (reserved.has(String(next))) next++;
+    return String(next);
   }
 
-  private static appendEndnoteDef(editor: MinimalEditor, contentAfterRefInsert: string, def: string): void {
-    const bibStart = contentAfterRefInsert.indexOf(BIBLIOGRAPHY_START);
-    if (bibStart !== -1) {
-      let ins = bibStart;
-      while (ins > 0 && contentAfterRefInsert[ins - 1] === "\n") ins--;
-      editor.replaceRange("\n\n" + def, editor.offsetToPos(ins), editor.offsetToPos(ins));
-    } else {
-      editor.replaceRange("\n\n" + def, editor.offsetToPos(contentAfterRefInsert.length));
+  /** Insert after the selection. Both edits use offsets in the original document. */
+  private static insertNote(editor: MinimalEditor, marker: string, definition?: string): void {
+    const target = editor as MinimalEditor & Partial<Editor>;
+    const at = target.getCursor("to");
+    const start = editor.posToOffset(at);
+    const changes = [{ from: at, to: at, text: marker }];
+    let cursor = start + marker.length;
+    if (definition) {
+      const content = editor.getValue();
+      const bib = content.indexOf(BIBLIOGRAPHY_START);
+      let pos = bib < 0 ? content.length : bib;
+      if (bib >= 0) {
+        while (pos > 0 && content[pos - 1] === "\n" && pos !== start) pos--;
+      }
+      const after = bib < 0 || pos <= bib - 2 ? "" : "\n".repeat(2 - (bib - pos));
+      const text = "\n\n" + definition + after;
+      if (pos === start) changes[0].text += text;
+      else {
+        const from = editor.offsetToPos(pos);
+        changes.push({ from, to: from, text });
+        if (pos < start) cursor += text.length;
+      }
     }
+    if (marker.startsWith("[^")) {
+      // Verify both ends before a transaction, including the case of an unclosed fence at EOF.
+      let staged = editor.getValue();
+      for (const change of [...changes].sort((a,b) => editor.posToOffset(b.from) - editor.posToOffset(a.from))) {
+        const pos = editor.posToOffset(change.from);
+        staged = staged.slice(0,pos) + change.text + staged.slice(pos);
+      }
+      const parsed = parseFootnoteDocument(staged);
+      const key = footnoteKey(marker.slice(2,-1));
+      if (!parsed.references.some(ref => ref.from === cursor - marker.length && footnoteKey(ref.label) === key) ||
+          parsed.definitions.filter(def => footnoteKey(def.label) === key).length !== 1) {
+        throw new CitationPlacementError("Cannot safely place this footnote marker and its definition here. Original text preserved.");
+      }
+    }
+    if (target.transaction) {
+      target.transaction({ changes }, "input.zotero-citation");
+    } else {
+      changes.sort((a,b) => editor.posToOffset(b.from) - editor.posToOffset(a.from));
+      for (const change of changes) editor.replaceRange(change.text, change.from, change.to);
+    }
+    target.setCursor?.(editor.offsetToPos(cursor));
   }
 
   // ════════════════════════════════════════════════════════════════════════
@@ -424,11 +473,11 @@ export class CitationManager {
   // ════════════════════════════════════════════════════════════════════════
 
   static insertInline(editor: MinimalEditor, item: ZoteroItem, style: string, page?: string): void {
-    editor.replaceSelection(CitationManager.buildInlineFootnote(item, style, page));
+    CitationManager.insertNote(editor, CitationManager.buildInlineFootnote(item, style, page));
   }
 
   static insertInlineGroup(editor: MinimalEditor, entries: CitationInsertEntry[], style: string): void {
-    editor.replaceSelection(CitationManager.buildInlineFootnoteGroup(entries, style));
+    CitationManager.insertNote(editor, CitationManager.buildInlineFootnoteGroup(entries, style));
   }
 
   static insertEndnote(editor: MinimalEditor, item: ZoteroItem, style: string, page?: string): void {
@@ -443,22 +492,20 @@ export class CitationManager {
       )
     );
     if (existing) {
-      editor.replaceSelection(`[^${existing.label}]`);
+      CitationManager.insertNote(editor, `[^${existing.label}]`);
       return;
     }
     const label = CitationManager.nextNumericEndnoteLabel(content);
     const def = CitationManager.buildEndnoteDefGroup(label, entries, style);
-    editor.replaceSelection(`[^${label}]`);
-    const updated = editor.getValue();
-    CitationManager.appendEndnoteDef(editor, updated, def);
+    CitationManager.insertNote(editor, `[^${label}]`, def);
   }
 
   static insertInText(editor: MinimalEditor, item: ZoteroItem, style: string, page?: string): void {
-    editor.replaceSelection(CitationManager.buildInTextCitation(item, style, page));
+    CitationManager.insertNote(editor, CitationManager.buildInTextCitation(item, style, page));
   }
 
   static insertInTextGroup(editor: MinimalEditor, entries: CitationInsertEntry[], style: string): void {
-    editor.replaceSelection(CitationManager.buildInTextCitationGroup(entries, style));
+    CitationManager.insertNote(editor, CitationManager.buildInTextCitationGroup(entries, style));
   }
 
   static replaceInline(editor: MinimalEditor, existing: InlineCitation, item: ZoteroItem, style: string, page?: string): void {
@@ -549,12 +596,12 @@ export class CitationManager {
 
   static removeUnreferencedEndnotes(editor: MinimalEditor): number {
     let content = editor.getValue();
-    const referencedLabels = new Set(CitationManager.parseEndnoteRefs(content).map((r) => r.label));
+    const referencedLabels = new Set(parseFootnoteDocument(content).references.map(r => footnoteKey(r.label)));
     const defs = CitationManager.parseEndnoteDefs(content);
     let count = 0;
     for (let i = defs.length - 1; i >= 0; i--) {
       const d = defs[i];
-      if (referencedLabels.has(d.label) || d.entries.some(e=>e.error)) continue;
+      if (referencedLabels.has(footnoteKey(d.label)) || d.entries.some(e=>e.error)) continue;
       const body = citationBody(d.fullMatch,"endnote");
       // An unreferenced footnote with commentary must not be deleted by refresh.
       const boundary = body.indexOf(CITATION_END);
@@ -589,11 +636,22 @@ export class CitationManager {
     const refs=source==="endnote"?CitationManager.parseEndnoteRefs(content):[];
     const edits:Array<{from:number;to:number;text:string}>=[];
     const definitions:string[]=[];
-    const reserved = new Set([...parseFootnoteDocument(content).definitions,...parseFootnoteDocument(content).references].map(d=>footnoteKey(d.label)));
+    const document = parseFootnoteDocument(content);
+    const reserved = new Set([...document.definitions,...document.references].map(d=>footnoteKey(d.label)));
+    // Converting a definition referenced by another note would leave a dangling marker.
+    const nested = new Set<string>();
+    for (const ref of document.references) {
+      const parent = document.definitions.find(def => ref.from >= def.from && ref.to <= def.to);
+      if (parent) { nested.add(footnoteKey(parent.label)); nested.add(footnoteKey(ref.label)); }
+    }
     let next=1,count=0;
     for(const c of citations){
       const occurrences=source==="endnote"?refs.filter(r=>footnoteKey(r.label)===footnoteKey((c as EndnoteDef).label)):[];
       if(source==="endnote"&&!occurrences.length)continue;
+      if (source === "endnote" && nested.has(footnoteKey((c as EndnoteDef).label))) {
+        onIssue?.(CitationManager.issueFor(c, source, "boundary"));
+        continue;
+      }
       const reason=c.entries.some(e=>e.error)?"encoding":c.entries.some(e=>!itemMap.has(e.key))?"missing":null;
       if(reason){onIssue?.(CitationManager.issueFor(c,source,reason));continue;}
       const parts=resolveCitationContent(citationBody(c.fullMatch,source),c.entries,oldItems,style,source==="intext");

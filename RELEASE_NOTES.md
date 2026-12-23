@@ -1,20 +1,27 @@
-# Zotero Citations v0.3.1
+# Zotero Citations v0.3.2
 
-## Locator controls in footnote previews
+## Footnotes in Obsidian 1.16.2
 
-- When the Zotero item is not cached, the footnote preview attempts to fetch it before positioning locator controls. If the fetch fails, the original footnote text remains available and the existing fallback editing control may still appear.
-- If a stored citation differs from the current CSL output, locator markers are placed only where the text can be aligned to an exact shared prefix or suffix. If alignment cannot establish a locator position, the preview does not attach its marker to a guessed number. The stored citation and handwritten commentary are not rewritten by this preview change.
-- When the citation boundary is known but the locator is absent from the displayed citation, a compact add-locator control appears after the citation and before handwritten commentary. If the boundary cannot be established reliably, a fallback control may still be used.
+- In Reading view, click a footnote reference to follow Obsidian’s native link. Double-click the number beside the footnote definition to return to the exact reference you followed, even in long notes with repeated references.
+- Fixed undersized superscripts and missing or misnumbered markers at the start of a line or next to another footnote.
+- Editing long notes with many footnotes is faster. Moving the cursor or scrolling now reuses the previous footnote scan while the text is unchanged.
 
-## Preview responsiveness
+## Citation insertion and editing
 
-- Hover previews no longer search every installed CSL style when positioning locator controls. They use the selected style for this task; explicit refresh and migration retain their existing style-discovery behavior.
-- Footnote text is displayed before asynchronous locator-control work starts. This does not guarantee that item fetching or the controls complete immediately.
+- In footnote, endnote and in-text modes, inserting a new citation after a selection keeps the selected text intact. One undo removes both a new endnote marker and its definition.
+- Fixed cases where code examples affected footnote numbering or nested brackets in Markdown links and IEEE citations cut previews short.
+- A damaged locator no longer prevents other footnotes in the same note from displaying.
+
+## Protecting handwritten commentary
+
+- Refresh leaves an endnote unchanged when its label has multiple definitions or handwritten text precedes the generated citation. Cleanup preserves definitions referenced by other footnotes.
+- Live Word export stops if the plugin cannot safely separate a managed endnote citation from handwritten text.
 
 ## Verification
 
-- Regression tests cover missing item cache, changed citation text, ambiguous page numbers, commentary preservation, control placement and preview rendering order.
+- Tested citation insertion, undo, copy and paste, and navigation between repeated references in Obsidian 1.16.2 on macOS.
+- Zotero refreshed all 33 live citation fields across three test documents in Microsoft Word. The saved files retained the original item identifiers, locators and handwritten commentary.
 
 ---
 
-**Full Changelog**: [CHANGELOG.md](https://github.com/WesternGua/obsidian-zotero-citations/blob/0.3.1/CHANGELOG.md)
+**Full Changelog**: [CHANGELOG.md](https://github.com/WesternGua/obsidian-zotero-citations/blob/0.3.2/CHANGELOG.md)

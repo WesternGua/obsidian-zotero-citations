@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  clipboardPlainText, footnoteKey, parseFootnoteDocument, planFootnotePaste,
+  clipboardPlainText, footnoteKey, markdownCitationMask, parseFootnoteDocument, planFootnotePaste,
   prepareFootnoteCopy, readFootnoteClipboard, type FootnoteClipboardPayload, type TextEdit,
 } from "../src/FootnoteClipboard";
 import { CitationManager } from "../src/CitationManager";
@@ -133,4 +133,36 @@ assert.equal(crlfPayload.definitions[0].raw, "  [^n]: one\r\n\tcontinued\r");
 assert.ok(readFootnoteClipboard(JSON.stringify(crlfPayload), clipboardPlainText(crlfPayload).replace(/\r\n/g, "\n")));
 assert.equal(footnoteKey(" Mixed  Label "), "mixed label");
 
+const duplicate = "A[^old].\n\n[^Old]: First\n\n[^old]: Second";
+assert.equal(prepareFootnoteCopy(duplicate, 0, duplicate.length), null);
+assert.equal(prepareFootnoteCopy(duplicate, 0, 8), null);
+const tick = String.fromCharCode(96);
+const afterCode = parseFootnoteDocument(tick + "x" + tick + "[^1]: note");
+assert.equal(afterCode.definitions.length, 0);
+assert.equal(afterCode.references[0].label, "1");
+const large = "Existing[^1][^9007199254740990][^9007199254740991][^9007199254740992].\n\n[^1]: Other";
+const largeResult = paste(large, payload, 0);
+assert.ok(largeResult.startsWith("Alpha[^2] and again[^2]"));
+assert.ok(largeResult.includes("[^2]: " + metadata));
 console.log("Footnote clipboard parsing, metadata preservation, label conflicts, fallback and paste-plan tests passed.");
+
+// Masking keeps UTF-16 editor offsets and CRLFs even with multiple kinds of
+// hidden material in a single note. Citation metadata is visible only to CSL.
+{
+  const note = ["---", "hidden: '[^front]'", "---", "~~~", "[^fence]: 隐藏🧑‍⚖️", "~~~",
+    "甲👋`[^code]` <!-- [^hidden] --> \\[^escape] 乙[^real]。", "",
+    "[^real]: <!-- zotero:EXAMPLE1:20 --> 正文<!-- /zotero-citation -->",
+    "<!-- 未闭合[^tail]"].join("\r\n");
+  const masked = markdownCitationMask(note);
+  assert.equal(masked.length, note.length);
+  assert.equal(masked.indexOf("<!-- zotero:"), note.indexOf("<!-- zotero:"));
+  assert.deepEqual(masked.match(/\r\n/g), note.match(/\r\n/g));
+  const doc = parseFootnoteDocument(note);
+  assert.deepEqual(doc.references.map(r => r.label), ["real"]);
+  assert.deepEqual(doc.definitions.map(d => d.label), ["real"]);
+  assert.equal(doc.references[0].from, note.indexOf("[^real]"));
+  assert.equal(doc.definitions[0].from, note.indexOf("[^real]:"));
+  const long = Array.from({length:1000}, (_,i)=>"段落👋[^" + i + "]。").join("\n\n");
+  assert.equal(markdownCitationMask(long), long);
+  assert.equal(parseFootnoteDocument(long).references[999].from, long.lastIndexOf("[^999]"));
+}

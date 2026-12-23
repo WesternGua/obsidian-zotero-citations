@@ -14,6 +14,7 @@ export interface I18NDict {
 
 export const I18N: { zh: I18NDict; en: I18NDict } = {
   zh: {
+    "notice.invalidNotePosition": "无法在当前位置同时插入脚注标记和定义。请检查代码块是否闭合，或改在正文中插入。原文已保留。",
     "notice.operationChanged": "正文或打开的文档已发生变化，本次操作已取消，原文未替换。请重试。",
     "export.invalidPort": "Zotero 连接端口必须为 1–65535 的整数。",
     "issues.title": "引用更新问题",
@@ -193,6 +194,7 @@ export const I18N: { zh: I18NDict; en: I18NDict } = {
     "unlink.done": "已解除 {count} 个引用的链接",
   },
   en: {
+    "notice.invalidNotePosition": "Cannot insert the reference and its definition here. Check for an open code block or choose a position in the body. The text is unchanged.",
     "notice.operationChanged": "The document changed while this operation was pending. Nothing was replaced. Please retry.",
     "export.invalidPort": "The Zotero connection port must be an integer from 1 to 65535.",
     "issues.title": "Citation update issues",

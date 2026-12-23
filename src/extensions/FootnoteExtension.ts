@@ -1,3 +1,4 @@
+import { markdownCitationMask, footnoteKey, parseFootnoteDocument, type FootnoteDefinition } from "../FootnoteClipboard";
 import { alignLocatorPreview } from "../LocatorPreviewAlignment";
 /**
  * FootnoteExtension.ts – CodeMirror extension for Word-style footnote rendering
@@ -85,7 +86,9 @@ class FnWidget extends WidgetType {
       this.referenceFrom === other.referenceFrom &&
       this.domId === other.domId &&
       this.isHighlighted === other.isHighlighted &&
-      this.preview.edit?.from === other.preview.edit?.from
+      this.preview.edit?.from === other.preview.edit?.from &&
+      this.preview.edit?.original === other.preview.edit?.original &&
+      this.preview.display === other.preview.display
     );
   }
 
@@ -157,7 +160,7 @@ export function createFootnoteExtension(options: FootnoteExtensionOptions) {
         this.decorations = buildDeco(view, options);
       }
       update(update: ViewUpdate) {
-        if (update.docChanged || update.viewportChanged || update.selectionSet) {
+        if (update.docChanged || update.viewportChanged || update.selectionSet || update.transactions.some(tr => tr.reconfigured)) {
           this.decorations = buildDeco(update.view, options);
         }
       }
@@ -166,33 +169,45 @@ export function createFootnoteExtension(options: FootnoteExtensionOptions) {
   )];
 }
 
-function buildDeco(view: EditorView, options: FootnoteExtensionOptions) {
-  const doc = view.state.doc.toString();
-  const renderFootnoteMarkers = options.isEnabled();
-  const inTextCitations = CitationManager.parseInTextCitations(doc);
-  if (!renderFootnoteMarkers && !inTextCitations.length) return Decoration.none;
+// Cursor and viewport changes reuse the parse of this immutable CodeMirror document.
+interface MarkerHit extends PreviewInfo {
+  start: number; end: number; num: number; identifier: string; domId: string;
+}
+const markerCache = new WeakMap<EditorView, {
+  document: EditorView["state"]["doc"]; enabled: boolean; text: string; hits: MarkerHit[];
+}>();
 
-  const sel = view.state.selection.main;
-  const sourcePath = view.state.field(editorInfoField, false)?.file?.path ?? options.getSourcePath();
-  const endnotePreviews = buildEndnotePreviewMap(doc, options.app);
-
-  const hits: Array<{
-    start: number; end: number; num: number;
-    markdown: string; text: string; identifier: string;
-    domId: string; display: "footnote" | "intext"; edit?: EditInfo | null;
-  }> = [];
-
-  const tokenRe = /\^\[(?:[^\]\\]|\\.)*\]|\[\^([^\]\n]+)\](?!:)/g;
+function collectMarkers(doc: string, renderFootnoteMarkers: boolean, app: App): MarkerHit[] {
+  const mask = markdownCitationMask(doc);
+  const inTextCitations = CitationManager.parseInTextCitations(doc, mask);
+  if (!renderFootnoteMarkers && !inTextCitations.length) return [];
+  const parsed = parseFootnoteDocument(doc);
+  const references = new Map(parsed.references.map(ref => [ref.from, ref]));
+  const endnotePreviews = buildEndnotePreviewMap(parsed.definitions, app);
+  const hits: MarkerHit[] = [];
+  const tokenRe = /\^\[|\[\^/g;
   let sequence = 0;
   let inlineSerial = 0;
   const refOrder = new Map<string, number>();
   const refUses = new Map<string, number>();
   let m: RegExpExecArray | null;
 
-  while ((m = tokenRe.exec(doc)) !== null) {
-    const raw = m[0];
-    if (raw.startsWith("^[")) {
-      const preview = extractInlinePreview(raw, sequence, options.app);
+  while ((m = tokenRe.exec(mask)) !== null) {
+    if (m[0] === "^[") {
+      const lineStart = mask.lastIndexOf("\n", m.index - 1) + 1;
+      if (/^(?: {4}|\t)/.test(doc.slice(lineStart, m.index))) continue;
+      // IEEE citations and Markdown links may include balanced brackets.
+      let end = tokenRe.lastIndex, depth = 1;
+      while (end < mask.length && depth) {
+        if (mask[end] === "[") depth++;
+        if (mask[end] === "]") depth--;
+        if (mask[end] === "\n" && mask[end + 1] === "\n") break;
+        end++;
+      }
+      if (depth) continue;
+      const raw = doc.slice(m.index, end);
+      tokenRe.lastIndex = end;
+      const preview = extractInlinePreview(raw, sequence, app);
       if (preview.display !== "intext" && !renderFootnoteMarkers) continue;
       if (preview.edit) {
         preview.edit.from = m.index;
@@ -208,12 +223,11 @@ function buildDeco(view: EditorView, options: FootnoteExtensionOptions) {
       continue;
     }
 
-    const lineStart = doc.lastIndexOf("\n", m.index - 1) + 1;
-    const before = doc.slice(lineStart, m.index);
-    if (/^\s*$/.test(before)) continue;
-    if (!renderFootnoteMarkers) continue;
-
-    const label = m[1].trim().toLowerCase();
+    const ref = references.get(m.index);
+    if (!ref || !renderFootnoteMarkers) continue;
+    tokenRe.lastIndex = ref.to;
+    const raw = doc.slice(ref.from, ref.to);
+    const label = footnoteKey(ref.label);
     let ordinal = refOrder.get(label);
     if (ordinal == null) {
       sequence++;
@@ -231,7 +245,7 @@ function buildDeco(view: EditorView, options: FootnoteExtensionOptions) {
       domId: repeatCount > 0 ? `${ordinal}-${repeatCount}` : `${ordinal}`,
       ...(endnotePreview ?? {
         markdown: "",
-        text: appT(options.app, "footnote.fallback", { value: ordinal }),
+        text: appT(app, "footnote.fallback", { value: ordinal }),
         display: "footnote" as const,
       }),
     });
@@ -248,7 +262,7 @@ function buildDeco(view: EditorView, options: FootnoteExtensionOptions) {
       identifier: `[intext-legacy-${legacy.index}]`,
       domId: `intext-${legacy.index}`,
       display: "intext",
-      edit: {
+      edit: legacy.entries.some(entry => entry.error) ? null : {
         kind: "intext",
         key: legacy.key,
         locator: legacy.page,
@@ -260,17 +274,34 @@ function buildDeco(view: EditorView, options: FootnoteExtensionOptions) {
     });
   }
 
-  hits.sort((a, b) => a.start - b.start);
+  return hits.sort((a, b) => a.start - b.start);
+}
+
+function buildDeco(view: EditorView, options: FootnoteExtensionOptions) {
+  const enabled = options.isEnabled();
+  const document = view.state.doc;
+  let cache = markerCache.get(view);
+  if (!cache || cache.document !== document || cache.enabled !== enabled) {
+    const text = document.toString();
+    cache = { document, enabled, text, hits: collectMarkers(text, enabled, options.app) };
+    markerCache.set(view, cache);
+  }
+  const { text: doc, hits } = cache;
+  if (!hits.length) return Decoration.none;
+  const selection = view.state.selection;
+  const sourcePath = view.state.field(editorInfoField, false)?.file?.path ?? options.getSourcePath();
   const ranges: Range<Decoration>[] = [];
   let lastEnd = -1;
 
   for (const { start, end, num, markdown, text, identifier, domId, display, edit } of hits) {
     if (start < lastEnd) continue;
-    if (sel.from <= end && sel.to >= start) continue;
+    if ((selection.ranges ?? [selection.main]).some(sel => sel.from <= end && sel.to >= start)) continue;
     if (!inViewport(view, start, end)) continue;
 
     ranges.push(
       Decoration.replace({
+        // Do not let a hidden native opening delimiter mask the widget at line start.
+        inclusiveStart: start === 0 || doc[start - 1] === "\n",
         widget: new FnWidget(
           num, { markdown, text, display, edit }, options.app,
           () => sourcePath, view, identifier, domId,
@@ -344,78 +375,45 @@ function extractInlinePreview(rawMarker: string, num: number, app: App): { markd
   };
 }
 
-function buildEndnotePreviewMap(doc: string, app: App): Map<string, { markdown: string; text: string; display: "footnote" | "intext"; edit?: EditInfo | null }> {
-  const map = new Map<string, { markdown: string; text: string; display: "footnote" | "intext"; edit?: EditInfo | null }>();
-  const lines = doc.split("\n");
-  const lineOffsets: number[] = [];
-  let docOffset = 0;
-  for (const line of lines) {
-    lineOffsets.push(docOffset);
-    docOffset += line.length + 1;
-  }
-
-  for (let i = 0; i < lines.length; i++) {
-    const match = lines[i].match(/^\[\^([^\]\n]+)\]:\s*(.*)$/);
-    if (!match) continue;
-    const label = match[1].trim().toLowerCase();
-    const body = [match[2]];
-    let next = i + 1;
-    while (next < lines.length) {
-      const line = lines[next];
-      if (/^( {4}|\t)/.test(line)) {
-        body.push(line.replace(/^( {4}|\t)/, ""));
-        next++;
-        continue;
-      }
-      if (line.trim() === "" && next + 1 < lines.length && /^( {4}|\t)/.test(lines[next + 1])) {
-        body.push("");
-        next++;
-        continue;
-      }
-      break;
+function buildEndnotePreviewMap(definitions: FootnoteDefinition[], app: App): Map<string, PreviewInfo> {
+  const map = new Map<string, PreviewInfo>();
+  for (const def of definitions) {
+    const label = footnoteKey(def.label);
+    const existing = map.get(label);
+    if (existing) {
+      // A duplicate label has no unambiguous target for an in-place edit.
+      existing.edit = null;
+      continue;
     }
-    const metadata = parseZoteroMetadata(body.join("\n"));
+    const metadata = parseZoteroMetadata(citationBody(def.raw, "endnote").replace(/\n(?: {4}|\t)/g, "\n"));
     const markdown = metadata.markdown.trim();
-    const endLine = next - 1;
     map.set(label, {
       markdown,
       text: normalizeTooltipText(markdown) || appT(app, "footnote.fallback", { value: label }),
       display: "footnote",
       edit: metadata.key ? {
         kind: "endnote", key: metadata.key, locator: metadata.locator,
-        entries: metadata.entries, original: doc.slice(lineOffsets[i], lineOffsets[endLine] + lines[endLine].length),
-        label: match[1], from: lineOffsets[i], to: lineOffsets[endLine] + lines[endLine].length,
+        entries: metadata.entries, original: def.raw,
+        label: def.label, from: def.from, to: def.to,
       } : null,
     });
-    i = next - 1;
   }
   return map;
 }
 
 function parseZoteroMetadata(text: string): { kind: "inline" | "intext" | "none"; key: string; locator: string; markdown: string; entries: CitationEntry[] } {
-  const inlineMatch = text.match(/^<!--\s*zotero:([^:>]+):([^ ]*)\s*-->\s*/);
-  if (inlineMatch) {
-    return {
-      kind: "inline",
-      key: inlineMatch[1],
-      locator: decodeURIComponent(inlineMatch[2] || ""),
-      entries: CitationManager.parseZoteroEntries(text, "zotero"),
-      markdown: stripZoteroMetadataComments(text.slice(inlineMatch[0].length)),
-    };
-  }
-
-  const inTextMatch = text.match(/^<!--\s*zotero-intext:([^:>]+):([^ ]*)\s*-->\s*/);
-  if (inTextMatch) {
-    return {
-      kind: "intext",
-      key: inTextMatch[1],
-      locator: decodeURIComponent(inTextMatch[2] || ""),
-      entries: CitationManager.parseZoteroEntries(text, "zotero-intext"),
-      markdown: stripZoteroMetadataComments(text.slice(inTextMatch[0].length)),
-    };
-  }
-
-  return { kind: "none", key: "", locator: "", markdown: text, entries: [] };
+  const prefix = text.match(/^<!--\s*(zotero(?:-intext)?):/);
+  if (!prefix) return { kind: "none", key: "", locator: "", markdown: text, entries: [] };
+  const marker = prefix[1] === "zotero-intext" ? "zotero-intext" : "zotero";
+  const entries = CitationManager.parseZoteroEntries(text, marker);
+  // Keep malformed groups readable without overwriting any of their members.
+  const editable = entries.length > 0 && !entries.some(entry => entry.error);
+  return {
+    kind: marker === "zotero-intext" ? "intext" : "inline",
+    key: editable ? entries[0].key : "",
+    locator: editable ? entries[0].page : "",
+    entries, markdown: stripZoteroMetadataComments(text),
+  };
 }
 
 function stripZoteroMetadataComments(text: string): string {

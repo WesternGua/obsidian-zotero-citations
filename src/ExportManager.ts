@@ -83,7 +83,7 @@ export function collectManagedItemKeys(content: string): string[] {
   for (const citation of CitationManager.parseInlineCitations(content)) {
     for (const entry of citation.entries) keys.add(entry.key);
   }
-  for (const citation of CitationManager.parseEndnoteDefs(content)) {
+  for (const citation of CitationManager.parseEndnoteDefs(content, true)) {
     for (const entry of citation.entries) keys.add(entry.key);
   }
   for (const citation of CitationManager.parseInTextCitations(content)) {
@@ -183,7 +183,10 @@ export function transformManagedCitationsForPandoc(
     citationCount += citation.entries.length;
   }
 
-  for (const citation of CitationManager.parseEndnoteDefs(content)) {
+  // Never silently downgrade ambiguous or manually prefixed notes to plain text.
+  const endnotes = CitationManager.parseEndnoteDefs(content);
+  if (endnotes.length !== CitationManager.parseEndnoteDefs(content, true).length) throw new CitationBoundaryError();
+  for (const citation of endnotes) {
     replacements.push({
       start: citation.defIndex,
       end: citation.defIndex + citation.fullMatch.length,

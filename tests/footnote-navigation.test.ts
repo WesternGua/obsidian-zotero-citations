@@ -15,3 +15,6 @@ const view:any={get state(){return state;},contentDOM:{focus(options:any){assert
 assert.equal(navigateFootnote(view,second+2),true);assert.equal(state.selection.main.head,def);
 assert.equal(navigateFootnote(view,def+2),true);assert.equal(state.selection.main.head,second);assert.equal(focuses,2);assert.equal(state.doc.toString(),text);assert.ok(transactions.every(t=>t.effects));
 console.log("Footnote double-click destinations, repeated references and non-mutating editor navigation tests passed.");
+
+const adjacent = "正文[^1][^2]。\n\n[^1]: A\n\n[^2]: B";
+assert.equal(resolveFootnoteJump(adjacent, adjacent.indexOf("[^2]"))?.to, adjacent.indexOf("[^2]:"));

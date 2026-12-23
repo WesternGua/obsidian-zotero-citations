@@ -25,7 +25,7 @@ sup.zotero-fn-num,
 sup.zotero-fn-num > .zotero-footnote-marker {
   color: var(--text-accent);
   display: inline;
-  font-size: 0.75em;
+  font-size: inherit;
   font-weight: 500;
   cursor: pointer;
   font-family: var(--font-text);
@@ -58,9 +58,12 @@ mark .zotero-rendered-footnote-ref {
   border: none;
 }
 
+.markdown-rendered sup.footnote-ref > a.zotero-rendered-footnote-ref,
 a.zotero-rendered-footnote-ref {
+  background: transparent;
+  padding: 0;
   color: var(--text-accent);
-  font-size: 0.75em;
+  font-size: inherit;
   text-decoration: none;
   box-shadow: none;
   border: none;
