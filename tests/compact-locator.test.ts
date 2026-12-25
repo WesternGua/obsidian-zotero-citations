@@ -52,6 +52,12 @@ try {
     const value = label === "timestamp" ? "01:23:45" : "5-21";
     return [serializeLocator({label,value}),label,value];
   });
+  cases.push(
+    ["{article-locator 12(2)(b)}", "article-locator", "12(2)(b)"],
+    ["{para. 45(a)–(c)}", "paragraph", "45(a)–(c)"],
+    ["{p. 24、36–38}", "page", "24、36–38"],
+    ["{p. 24，36–38}", "page", "24，36–38"],
+  );
   const assertions = cases.map(([raw,label,value]) => `do local label, value, suffix = parse("${raw}"); assert(label == "${label}", "${label} type"); assert(value == "${value}", "${label} value: "..tostring(value)); assert(suffix == "", "${label} suffix") end`).join("\n");
   const filter = path.join(temp,"locator-test.lua");
   fs.writeFileSync(filter, `local lpeg = require("lpeg")

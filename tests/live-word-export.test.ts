@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -51,6 +52,34 @@ assert.match(transformed.content, /^\[\^7\]: \[@alpha2020, pp\. 20-22\]$/m);
 assert.match(transformed.content, /ADDIN ZOTERO_BIBL/);
 assert.doesNotMatch(transformed.content, /<!-- zotero:/);
 assert.doesNotMatch(transformed.content, /^> Alpha$/m);
+
+assert.equal(
+  buildPandocCitation([
+    { key: "ITEM_A", page: "article-locator 12(2)(b)", formattedText: "" },
+    { key: "ITEM_B", page: "p. 24、36–38", formattedText: "" },
+  ], keys),
+  "[@alpha2020, {article-locator 12(2)(b)}; @beta2024, {p. 24、36–38}]",
+);
+
+// Exercise the actual Markdown reader. A truncated id silently shifts the
+// remaining characters into the locator before the Zotero filter runs.
+const trickyKeys = ["O’Connor2025", "O'Neil", "中文+Study", "a--b", "end.", "a;b"];
+const cluster = buildPandocCitation(
+  trickyKeys.map((key) => ({ key, page: "p. 42", formattedText: "" })),
+  new Map(trickyKeys.map((key) => [key, key])),
+);
+assert.equal(cluster, `[${trickyKeys.map((key) => `@{${key}}, p. 42`).join("; ")}]`);
+const parsed = spawnSync("pandoc", ["-f", "markdown", "-t", "json"], { input: cluster, encoding: "utf8" });
+if ((parsed.error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+  assert.equal(parsed.status, 0, parsed.stderr);
+  const [cite] = JSON.parse(parsed.stdout).blocks[0].c;
+  assert.equal(cite.t, "Cite");
+  assert.deepEqual(cite.c[0].map((c) => c.citationId), trickyKeys);
+  for (const c of cite.c[0]) {
+    const suffix = c.citationSuffix.map((part) => part.c ?? " ").join("");
+    assert.equal(suffix.replace(/\s/g, " "), ", p. 42");
+  }
+}
 
 assert.throws(
   () => buildPandocCitation([{ key: "ITEM_A", page: "", formattedText: "" }], new Map()),

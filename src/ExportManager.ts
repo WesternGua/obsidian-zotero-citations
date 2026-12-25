@@ -97,19 +97,23 @@ export function buildPandocCitation(entries: CitationEntry[], citationKeys: Map<
   const citations = entries.map((entry) => {
     const citekey = citationKeys.get(entry.key)?.trim();
     if (!citekey) throw new Error(`Missing Better BibTeX citation key for Zotero item ${entry.key}`);
-    // Pandoc citation identifiers cannot contain whitespace or citation-cluster
-    // delimiters. Better BibTeX normally guarantees this; fail explicitly if a
-    // custom key would produce ambiguous Markdown.
-    if (/\s|[\[\];]/.test(citekey)) {
+    // Bare @keys can be truncated at punctuation, e.g. People’s or A--B.
+    // Pandoc's explicit @{key} form keeps the full key separate from the locator.
+    if (/[\s{}]/.test(citekey)) {
       throw new Error(`Unsupported Better BibTeX citation key: ${citekey}`);
     }
+    const citationId = /^\w+(?:-\w+)*$/.test(citekey) ? citekey : `{${citekey}}`;
     // A semicolon separates items inside a Pandoc citation cluster, while a
     // closing bracket terminates the cluster. Locators may legitimately use
     // both characters (for example, "paras. 1–3; arts. 1, 3"), so escape them
     // in the temporary Markdown. Pandoc removes the escape before the Lua
     // filter parses the locator and suffix.
     const locator = entry.page.trim().replace(/([;\]])/g, "\\$1");
-    return `@${citekey}${locator ? `, ${locator}` : ""}`;
+    // Keep subdivisions and Chinese page lists in Zotero's locator field.
+    // Without explicit boundaries the filter moves them into the suffix.
+    const explicitLocator = /[()（）、，]/.test(locator) && !/[{}]/.test(locator)
+      ? `{${locator}}` : locator;
+    return `@${citationId}${explicitLocator ? `, ${explicitLocator}` : ""}`;
   });
   return `[${citations.join("; ")}]`;
 }
